@@ -112,8 +112,9 @@ def main(
                            markeredgecolor='black', markersize=12,
                            label='Lowest mean; significant vs all'))
     labels.append('Lowest mean; significant vs all')
-    ax.legend(handles=handles, labels=labels, loc='upper left', fontsize=12,
-              frameon=True, edgecolor='black')
+    ax.legend(handles=handles, labels=labels, bbox_to_anchor=(1.02, 1),
+              loc='upper left', fontsize=12, frameon=True,
+              edgecolor='black')
 
     plt.tight_layout()
     fh.save_figure(fig, f'double_missing_barchart{suffix}', output_dir)
