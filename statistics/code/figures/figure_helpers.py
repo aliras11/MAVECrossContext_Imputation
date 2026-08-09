@@ -96,6 +96,26 @@ PERCENT_PANEL_COLUMNS = {
     "significant_0_05",
 }
 
+COLUMN_MEAN_BASELINE_HALF_WIDTH = 0.42
+COLUMN_MEAN_WINNER_MARKER_GAP = 0.12
+
+
+def column_mean_baseline_extent(group_x: float) -> tuple[float, float]:
+    """Return the horizontal extent of one Column Mean reference segment."""
+    return (
+        group_x - COLUMN_MEAN_BASELINE_HALF_WIDTH,
+        group_x + COLUMN_MEAN_BASELINE_HALF_WIDTH,
+    )
+
+
+def column_mean_winner_marker_position(
+    group_x: float,
+    mean_rmse: float,
+) -> tuple[float, float]:
+    """Place a winning Column Mean star just beyond its dashed segment."""
+    _, line_end = column_mean_baseline_extent(group_x)
+    return line_end + COLUMN_MEAN_WINNER_MARKER_GAP, mean_rmse
+
 
 def _load_statistics_csv(
     statistics_dir: Path,

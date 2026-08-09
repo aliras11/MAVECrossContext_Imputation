@@ -88,7 +88,9 @@ def main(
             displayed_models={order[i] for i in finite} | {"col_mean"},
         ):
             if best_model == "col_mean":
-                bar_x, marker_y = x[j], cm_means[j] + 0.006
+                bar_x, marker_y = fh.column_mean_winner_marker_position(
+                    x[j], cm_means[j]
+                )
             else:
                 offset, m, s = bar_containers[best_model]
                 bar_x = x[j] + offset
@@ -98,7 +100,8 @@ def main(
 
     for j, rate in enumerate(plot_rates):
         if np.isfinite(cm_means[j]):
-            ax.hlines(cm_means[j], x[j] - 0.42, x[j] + 0.42,
+            xmin, xmax = fh.column_mean_baseline_extent(x[j])
+            ax.hlines(cm_means[j], xmin, xmax,
                       colors='red', linestyles='--', linewidth=1.8, alpha=0.7,
                       label='Column Mean baseline' if j == 0 else None)
 
