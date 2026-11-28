@@ -8,8 +8,9 @@ suppressPackageStartupMessages({
 # Parse command line arguments
 args <- commandArgs(trailingOnly = TRUE)
 
-if (length(args) != 2) {
-  cat("Usage: Rscript mice_runon_splits.R <splits_dir> <test_rate>\n")
+selected <- length(args) == 6L
+if (!selected && length(args) != 2L) {
+  cat("Usage: Rscript mice_runon_splits.R <splits_dir> <test_rate> [<split_id> <target> <sources_csv> <out_root>]\n")
   cat("Example: Rscript mice_runon_splits.R /path/to/data_splits 10\n")
   quit(status = 1)
 }
@@ -17,6 +18,7 @@ if (length(args) != 2) {
 # Get arguments from command line
 splits_dir <- args[1]
 test_rate <- as.integer(args[2])
+out_root <- if (selected) args[6] else splits_dir
 
 # Fixed settings (unchanged)
 m_rounds <- 1
@@ -30,8 +32,16 @@ if (!dir.exists(test_frac_dir)) {
   stop(sprintf("Directory not found: %s", test_frac_dir))
 }
 
-# Find all train_split files
-train_files <- list.files(test_frac_dir, pattern = "^train_split_.*\\.csv$", full.names = TRUE)
+if (selected) {
+  if (!grepl("^[1-9][0-9]*$", args[3])) stop("Invalid split ID: ", args[3])
+  if (!nzchar(args[4]) || !grepl("^[^,]+(,[^,]+)*$", args[5])) stop("Supply a target and source list")
+  target <- paste0(args[4], "_score")
+  sources <- paste0(unique(strsplit(args[5], ",", fixed = TRUE)[[1]]), "_score")
+  train_files <- file.path(test_frac_dir, sprintf("train_split_r%d_s%s.csv", test_rate, args[3]))
+  if (!file.exists(train_files)) stop("Missing requested training split: ", train_files)
+} else {
+  train_files <- list.files(test_frac_dir, pattern = "^train_split_.*\\.csv$", full.names = TRUE)
+}
 if (length(train_files) == 0) {
   stop(sprintf("No train_split files found in: %s", test_frac_dir))
 }
@@ -50,23 +60,31 @@ for (train_file in train_files) {
   
   # Identify score columns
   score_cols <- grep("_score$", names(dat), value = TRUE)
-  if (length(score_cols) < 2) {
-    cat(sprintf("Skipping split %s: insufficient score columns\n", split_num))
-    next
+  if (selected) {
+    missing_cols <- setdiff(c(target, sources), score_cols)
+    if (length(missing_cols)) stop("Missing requested score columns: ", paste(missing_cols, collapse = ", "))
+    source_cols <- sources
+    target_cols <- target
+  } else {
+    if (length(score_cols) < 2) {
+      cat(sprintf("Skipping split %s: insufficient score columns\n", split_num))
+      next
+    }
+    source_cols <- target_cols <- score_cols
   }
-  
+
   # Convert character columns to factors for MICE
   char_cols <- sapply(dat, is.character)
   dat[char_cols] <- lapply(dat[char_cols], as.factor)
   
   # Create output directory for this split
-  split_output_dir <- file.path(splits_dir, paste0("mice_test_frac_", test_rate), paste0("split_", split_num))
+  split_output_dir <- file.path(out_root, paste0("mice_test_frac_", test_rate), paste0("split_", split_num))
   dir.create(split_output_dir, recursive = TRUE, showWarnings = FALSE)
   #dir.create(split_output_dir, recursive = TRUE, showWarnings = FALSE)
   
   # Loop over all pairs of score columns
-  for (i in score_cols) {
-    for (j in score_cols) {
+  for (i in source_cols) {
+    for (j in target_cols) {
       # Extract base names (remove _score suffix)
       i_base <- sub("(_score|_se)$", "", i)
       j_base <- sub("(_score|_se)$", "", j)
@@ -105,6 +123,7 @@ for (train_file in train_files) {
       
       # Check if there are any missing values to impute in the score columns
       if (!any(is.na(pair_data[[m1]]) | is.na(pair_data[[m2]]))) {
+        if (selected) stop("No missing scores for requested pair ", i_base, " -> ", j_base)
         cat(sprintf("    Skipping %s-%s: no missing values in score columns\n", i_base, j_base))
         next
       }
@@ -174,6 +193,7 @@ for (train_file in train_files) {
         cat(sprintf("    Saved: %s\n", output_filename))
         
       }, error = function(e) {
+        if (selected) stop(sprintf("Fit failed for %s -> %s: %s", i_base, j_base, conditionMessage(e)), call. = FALSE)
         cat(sprintf("    Error with %s-%s: %s\n", i_base, j_base, e$message))
       })
     }

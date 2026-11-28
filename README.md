@@ -171,6 +171,29 @@ Individual wrapper mapping:
 
 ### 5. Run individual models directly
 
+The regular-mask runners for MTHFR, AGXT, CBS and AIRE use the same method, target, rate and split arguments. Examples from the repository root:
+
+```bash
+# Preview the full AGXT benchmark (four maps, both directions, all six rates).
+python imputation/run_agxt.py all all --rate 10 20 40 60 80 90 --plan
+
+# Fit and score two specific splits at two rates.
+python imputation/run_agxt.py single reference_supplemented_b6 --rate 20 40 --split 2 17
+python imputation/run_cbs.py rf low_b6 --source all --rate 20 40 --split 2 17
+python imputation/run_aire.py all reporter --rate 20 40 --split 2 17
+python imputation/run_mthfr.py regression wt12 --source av12 --rate 40 --split 1
+
+# On Pitt, each array task handles one split at the requested rates.
+sbatch --array=2,17 cluster/submit_regular_protein.sh agxt all all --rate 20 40
+```
+
+- Methods are `mean`, `knn_direct`, `knn_diff`, `pca` (six ranks), `single`, `dual`, `rf`, `pmm`, `regression` (five specifications) and `all`. AIRE offers only mean, kNN, PCA, SingleAE and RF.
+- The target `all` selects every context and every applicable ordered map pair. A named AGXT reference-supplemented or CBS high-B6 target keeps the original pilot default of the corresponding low-B6 source plus the within-map self-fit where applicable. Other named targets default to all allowed sources. `--source` overrides pair selection. Within-map methods fit once per target.
+- An explicit `--rate` selects all 50 splits unless `--split` is given. Omitting both selects split 1 at 40%. The existing Pitt training/mask banks are read directly. Use `--splits-dir`, `--truth` and `--out-dir` to select other inputs or a separate output root. By default, predictions for each protein go in the `predictions/` directory beside its `data_splits/` directory. On Pitt, the full path is `/net/dali/home/roth/ser219/multiprotein_map_imputation_runs/<protein>/predictions/` for `mthfr`, `agxt`, `cbs`, and `aire`.
+- Between backgrounds, the runner pairs a missense or termination variant by residue position and destination (including `Ter`). For each held-out target, B1 requires a retained experimental score for its matched source variant. Paired prediction tables include both HGVS identifiers and context names.
+- Each fit is validated and scored before publication. R and autoencoder predictions retain the method-specific historical filenames. Within-map mean, kNN and PCA files are partitioned by method, rate, split and target. The HGVS-aligned RMSE and coverage tables live under `regular_scores/rate_<r>/split_<n>/<method>/<source>_to_<target>.csv`. Each within-map fit is also scored on the same B1 and B0 sets as the corresponding between-map fits. AIRE has W only. `--score-only` rescores the selected saved predictions without a fit.
+- Domain regressions leave predictions blank where the fixed effects cannot be estimated from retained training data. Coverage reports include eligible and predicted counts. B0 regression predictions also remain blank because the variant lacks an observed source score. Fit formulas are shared with the historical R entry point.
+
 The Python runners accept the options shown below. Run them from the repository root so local imports and output paths are unambiguous:
 
 ```bash

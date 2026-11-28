@@ -17,6 +17,12 @@ option_list <- list(
               help="Base directory containing test_frac_* subfolders with train_split_*.csv"),
   make_option(c("--rate"), type="integer", default=10,
               help="Test fraction rate selecting subfolder test_frac_{rate} (e.g., 10)"),
+  make_option(c("--splits"), type="character",
+              help="Comma-separated split IDs. By default read every training split in the rate folder."),
+  make_option(c("--source"), type="character", help="Source map name for a single directed pair"),
+  make_option(c("--target"), type="character", help="Target map name for a single directed pair"),
+  make_option(c("--estimable-only"), action="store_true", dest="estimable_only", default=FALSE,
+              help="Leave unsupported domain-model predictions missing and report counts"),
   make_option(c("--out_dir"), type="character", default="linear_models_outputs",
               help="Output base directory for per-model imputation CSVs")
 )
@@ -24,28 +30,96 @@ opt <- parse_args(OptionParser(option_list=option_list))
 splits_dir <- opt$splits_dir
 rate <- opt$rate
 out_dir <- opt$out_dir
+if (is.null(opt$source) != is.null(opt$target) ||
+    (!is.null(opt$source) && identical(opt$source, opt$target))) {
+  stop("Supply both --source and --target for a distinct pair, or omit both.")
+}
 
 tf_dir <- file.path(splits_dir, sprintf("test_frac_%d", rate))
 if (!dir.exists(tf_dir)) {
   stop(sprintf("Folder not found: %s", tf_dir))
 }
-split_files <- list.files(tf_dir, pattern="^train_split_.*\\.csv$", full.names=TRUE)
+selected_splits <- opt[["splits"]]
+if (is.null(selected_splits)) {
+  split_files <- list.files(tf_dir, pattern="^train_split_.*\\.csv$", full.names=TRUE)
+} else {
+  if (!grepl("^[1-9][0-9]*(,[1-9][0-9]*)*$", selected_splits)) stop("Invalid --splits list")
+  split_ids <- unique(strsplit(selected_splits, ",", fixed=TRUE)[[1]])
+  split_files <- file.path(tf_dir, sprintf("train_split_r%d_s%s.csv", rate, split_ids))
+  missing_files <- split_files[!file.exists(split_files)]
+  if (length(missing_files)) stop("Missing training split: ", missing_files[1])
+}
 if (!length(split_files)) {
   stop(sprintf("No train_split_*.csv files in %s", tf_dir))
 }
 
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
+# The fit is evaluated lazily so empty training sets and unfittable domain
+# contrasts can preserve the input CSV without changing the specified formula.
+predict_fit <- function(fit, model, train_data, newdata, from_col) {
+  mixed <- model %in% c("full_interaction_mixed", "mixed_random")
+  with_domain <- mixed || model == "full_interaction_linear"
+  predict_rows <- function(rows) {
+    if (mixed) predict(fit, newdata = rows, allow.new.levels = TRUE) else predict(fit, newdata = rows)
+  }
+  if (!opt$estimable_only) return(predict_rows(newdata))
+
+  result <- rep(NA_real_, nrow(newdata))
+  if (!nrow(train_data) || !nrow(newdata)) {
+    reason <- if (!nrow(train_data)) "no paired training scores" else "no target-missing rows with source observed"
+    message(sprintf("%s %s: predicted=0/%d (%s)", model, from_col, nrow(newdata), reason))
+    return(result)
+  }
+  if (!with_domain) return(predict_rows(newdata))
+
+  # Mixed models also omit training rows with missing random-effect groups.
+  needed <- if (mixed) c("domain", "str_aa_mut") else "domain"
+  used <- train_data[complete.cases(train_data[, needed, drop = FALSE]), , drop = FALSE]
+  domain_values <- split(used[[from_col]], used$domain, drop = TRUE)
+  if (length(domain_values) < 2L) {
+    message(sprintf("%s %s: predicted=0/%d (formula requires two training domains, found %d)",
+                    model, from_col, nrow(newdata), length(domain_values)))
+    return(result)
+  }
+  domains <- as.character(newdata$domain)
+  known <- domains %in% names(domain_values)
+  supported <- known
+  # An interaction fits a separate slope for each domain. The additive mixed
+  # model uses one common fixed slope, identifiable if any domain spans two x's.
+  one_value <- vapply(domain_values, function(x) length(unique(x)) == 1L, logical(1))
+  if (model != "mixed_random" || all(one_value)) {
+    for (d in names(domain_values)[one_value]) {
+      rows <- which(domains == d)
+      supported[rows] <- newdata[[from_col]][rows] == domain_values[[d]][1]
+    }
+  }
+  force(fit)
+  if (any(supported)) result[supported] <- predict_rows(newdata[supported, , drop = FALSE])
+  message(sprintf("%s %s: predicted=%d/%d unseen_domain=%d unsupported_source=%d",
+                  model, from_col, sum(!is.na(result)), length(result),
+                  sum(!known), sum(known & !supported)))
+  result
+}
+
 for (csv_path in split_files) {
   dat <- data.table::fread(csv_path, data.table = FALSE)
 
   # Identify score/map columns
   score_cols <- grep("_score$", names(dat), value = TRUE)
+  sources <- targets <- score_cols
+  if (!is.null(opt$source)) {
+    sources <- paste0(opt$source, "_score")
+    targets <- paste0(opt$target, "_score")
+    if (!all(c(sources, targets) %in% score_cols)) stop("Requested map missing in ", csv_path)
+  }
   if (length(score_cols) < 2) next
 
-  # Optional factors if present
-  if ("str_aa_mut" %in% names(dat)) dat$str_aa_mut <- as.factor(dat$str_aa_mut)
-  if ("domain" %in% names(dat))     dat$domain     <- as.factor(dat$domain)
+  # fread retains blank character fields as "". In the selected mode they
+  # cannot establish a training domain or a random-effect group.
+  exclude <- if (opt$estimable_only) c(NA, "") else NA
+  if ("str_aa_mut" %in% names(dat)) dat$str_aa_mut <- factor(dat$str_aa_mut, exclude = exclude)
+  if ("domain" %in% names(dat))     dat$domain     <- factor(dat$domain, exclude = exclude)
 
   # Split number
   split_num <- sub(".*_s([0-9]+)\\..*", "\\1", basename(csv_path))
@@ -66,18 +140,18 @@ for (csv_path in split_files) {
   non_numeric_cols <- unique(c(non_numeric_cols, intersect(important_cols, names(dat))))
 
   # Loop over ordered pairs
-  for (from_col in score_cols) {
-    for (to_col in score_cols) {
+  for (from_col in sources) {
+    for (to_col in targets) {
       if (from_col == to_col) next
 
       # Train on rows with both observed
       train_idx <- !is.na(dat[[from_col]]) & !is.na(dat[[to_col]])
-      if (!any(train_idx)) next
+      if (!opt$estimable_only && !any(train_idx)) next
       train_data <- dat[train_idx, , drop = FALSE]
 
       # Predict only for rows where target is missing but source present
       pred_idx <- is.na(dat[[to_col]]) & !is.na(dat[[from_col]])
-      if (!any(pred_idx)) next
+      if (!opt$estimable_only && !any(pred_idx)) next
       newdata <- dat[pred_idx, , drop = FALSE]
 
       # Ensure numeric for modeling
@@ -95,97 +169,40 @@ for (csv_path in split_files) {
       if (to_se %in% names(dat)) keep_cols <- c(keep_cols, to_se)
       keep_cols <- intersect(keep_cols, names(dat))  # Only existing columns
 
-      # 1) Basic linear model: to ~ from
-      tryCatch({
-        m_lm <- lm(as.formula(paste(to_col, "~", from_col)), data = train_data)
-        preds_lm <- predict(m_lm, newdata = newdata)
-
-        # Create subset with only relevant columns and fill predictions
-        out_lm <- dat[, keep_cols, drop = FALSE]
-        out_lm[[to_col]][pred_idx] <- preds_lm
-        out_lm$map_pair <- paste0(from_col, "_to_", to_col)
-        outfile_lm <- file.path(
-          out_split_dir,
-          sprintf("basic_linear_%s_to_%s_s%s_r%d.csv", from_col, to_col, split_num, rate)
-        )
-        data.table::fwrite(out_lm, outfile_lm)
-      }, error = function(e) {
-        cat(sprintf("Error in basic_linear %s->%s: %s\n", from_col, to_col, e$message))
-      })
-
-      # 2) One-parameter nonlinear model: to ~ 1 - B*(1 - from)
-      tryCatch({
-        m_nls <- nls(as.formula(paste(to_col, "~ 1 - B*(1 -", from_col, ")")),
-                     start = list(B = 1), data = train_data)
-        preds_nls <- predict(m_nls, newdata = newdata)
-        
-        out_nls <- dat[, keep_cols, drop = FALSE]
-        out_nls[[to_col]][pred_idx] <- preds_nls
-        out_nls$map_pair <- paste0(from_col, "_to_", to_col)
-        outfile_nls <- file.path(
-          out_split_dir,
-          sprintf("oneparam_linear_%s_to_%s_s%s_r%d.csv", from_col, to_col, split_num, rate)
-        )
-        data.table::fwrite(out_nls, outfile_nls)
-      }, error = function(e) {
-        cat(sprintf("Error in oneparam_linear %s->%s: %s\n", from_col, to_col, e$message))
-      })
-
-      # 3) Linear with interaction by domain (only if domain present)
+      fits <- list(
+        basic_linear = function() lm(as.formula(paste(to_col, "~", from_col)), data = train_data),
+        oneparam_linear = function() nls(as.formula(paste(to_col, "~ 1 - B*(1 -", from_col, ")")),
+                                         start = list(B = 1), data = train_data)
+      )
       if ("domain" %in% names(dat)) {
-        tryCatch({
-          m_lm_int <- lm(as.formula(paste(to_col, "~", from_col, "*domain")), data = train_data)
-          preds_lm_int <- predict(m_lm_int, newdata = newdata)
-          
-          out_lm_int <- dat[, keep_cols, drop = FALSE]
-          out_lm_int[[to_col]][pred_idx] <- preds_lm_int
-          out_lm_int$map_pair <- paste0(from_col, "_to_", to_col)
-          outfile_lm_int <- file.path(
-            out_split_dir,
-            sprintf("full_interaction_linear_%s_to_%s_s%s_r%d.csv", from_col, to_col, split_num, rate)
-          )
-          data.table::fwrite(out_lm_int, outfile_lm_int)
-        }, error = function(e) {
-          cat(sprintf("Error in full_interaction_linear %s->%s: %s\n", from_col, to_col, e$message))
-        })
+        fits$full_interaction_linear <- function() {
+          lm(as.formula(paste(to_col, "~", from_col, "*domain")), data = train_data)
+        }
       }
-
-      # 4) Mixed effects with random intercepts (only if factors exist)
       if (all(c("domain", "str_aa_mut") %in% names(dat))) {
-        # with interaction in fixed effects and random intercept by str_aa_mut
-        tryCatch({
-          m_lmer1 <- lmer(as.formula(paste(to_col, "~", from_col, "*domain + (1 | str_aa_mut)")),
-                          data = train_data, REML = TRUE)
-          preds_lmer1 <- predict(m_lmer1, newdata = newdata, allow.new.levels = TRUE)
-          
-          out_lmer1 <- dat[, keep_cols, drop = FALSE]
-          out_lmer1[[to_col]][pred_idx] <- preds_lmer1
-          out_lmer1$map_pair <- paste0(from_col, "_to_", to_col)
-          outfile_lmer1 <- file.path(
-            out_split_dir,
-            sprintf("full_interaction_mixed_%s_to_%s_s%s_r%d.csv", from_col, to_col, split_num, rate)
-          )
-          data.table::fwrite(out_lmer1, outfile_lmer1)
-        }, error = function(e) {
-          cat(sprintf("Error in full_interaction_mixed %s->%s: %s\n", from_col, to_col, e$message))
-        })
+        fits$full_interaction_mixed <- function() {
+          lmer(as.formula(paste(to_col, "~", from_col, "*domain + (1 | str_aa_mut)")),
+               data = train_data, REML = TRUE)
+        }
+        fits$mixed_random <- function() {
+          lmer(as.formula(paste(to_col, "~", from_col, "+ domain + (1 +", from_col, "| str_aa_mut)")),
+               data = train_data, REML = TRUE)
+        }
+      }
+      if (opt$estimable_only && length(fits) != 5L) stop("Regression requires domain and str_aa_mut columns")
 
-        # 5) random slope model
+      for (model in names(fits)) {
         tryCatch({
-          m_lmer2 <- lmer(as.formula(paste(to_col, "~", from_col, " + domain + (1 +", from_col, "| str_aa_mut)")),
-                          data = train_data, REML = TRUE)
-          preds_lmer2 <- predict(m_lmer2, newdata = newdata, allow.new.levels = TRUE)
-          
-          out_lmer2 <- dat[, keep_cols, drop = FALSE]
-          out_lmer2[[to_col]][pred_idx] <- preds_lmer2
-          out_lmer2$map_pair <- paste0(from_col, "_to_", to_col)
-          outfile_lmer2 <- file.path(
-            out_split_dir,
-            sprintf("mixed_random_%s_to_%s_s%s_r%d.csv", from_col, to_col, split_num, rate)
-          )
-          data.table::fwrite(out_lmer2, outfile_lmer2)
+          preds <- predict_fit(fits[[model]](), model, train_data, newdata, from_col)
+          out <- dat[, keep_cols, drop = FALSE]
+          out[[to_col]][pred_idx] <- preds
+          out$map_pair <- paste0(from_col, "_to_", to_col)
+          filename <- sprintf("%s_%s_to_%s_s%s_r%d.csv", model, from_col, to_col, split_num, rate)
+          data.table::fwrite(out, file.path(out_split_dir, filename))
         }, error = function(e) {
-          cat(sprintf("Error in mixed_random %s->%s: %s\n", from_col, to_col, e$message))
+          msg <- sprintf("Error in %s %s->%s: %s", model, from_col, to_col, conditionMessage(e))
+          if (opt$estimable_only) stop(msg, call. = FALSE)
+          cat(msg, "\n", sep = "")
         })
       }
     }
