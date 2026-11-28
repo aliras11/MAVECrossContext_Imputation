@@ -194,6 +194,28 @@ sbatch --array=2,17 cluster/submit_regular_protein.sh agxt all all --rate 20 40
 - Each fit is validated and scored before publication. R and autoencoder predictions retain the method-specific historical filenames. Within-map mean, kNN and PCA files are partitioned by method, rate, split and target. The HGVS-aligned RMSE and coverage tables live under `regular_scores/rate_<r>/split_<n>/<method>/<source>_to_<target>.csv`. Each within-map fit is also scored on the same B1 and B0 sets as the corresponding between-map fits. AIRE has W only. `--score-only` rescores the selected saved predictions without a fit.
 - Domain regressions leave predictions blank where the fixed effects cannot be estimated from retained training data. Coverage reports include eligible and predicted counts. B0 regression predictions also remain blank because the variant lacks an observed source score. Fit formulas are shared with the historical R entry point.
 
+#### Collect regular method-level loss tables
+
+For a full Pitt benchmark, submit one protein with the following command. It schedules the six rate arrays and runs the collector once all six succeed.
+
+```bash
+bash cluster/submit_regular_with_summaries.sh mthfr
+```
+
+Use `agxt`, `cbs`, or `aire` to select another protein. Prediction files and per-fit scores stay in `<protein>/predictions/`. Combined loss tables are published under `<protein>/splits_results_0506/`. The full run root on Pitt is `/net/dali/home/roth/ser219/multiprotein_map_imputation_runs`.
+
+The collector can also run independently on completed scores. Run it on a compute node. By default it checks all 50 splits at all six rates, including every applicable method and direction. A failed or incomplete collection leaves the previous summary snapshot available.
+
+```bash
+python postprocessing/collect_regular_losses.py mthfr
+```
+
+The tables use the historical filenames, task columns, source–target delimiters and scored-point counts. A between-map fit contributes a B1 and a B0 loss. A within-map fit contributes its W loss; Column Mean also exports its task-matched B1/B0 losses. All other matched within-map subsets remain available in the per-fit scores. Regression B0 has zero scored predictions and undefined RMSE. The tables cover held-out **score** loss. Historical training diagnostics and counts that the new scorer does not measure have empty fields. The historical kNN/mean SE-loss rows would require separate SE scoring.
+
+For a pilot, pass `--available --predictions <prediction-root> [<second-root> ...] --output-dir <pilot-summary-dir>`. Each logical input file must come from one root. Partial summaries belong in a separate directory. Column Mean's provenance paths are relative to the common parent of the predictions and split bank (the protein directory for the default production layout). Its `n_points` is the number of targets with a scored prediction.
+
+The Python statistics reader `load_main_results` retains its MTHFR defaults. For a complete regular run of another protein, pass its ordered context names via `contexts=`. Legacy analyses that require MTHFR-specific contexts or no-double-missing results still require their original inputs.
+
 The Python runners accept the options shown below. Run them from the repository root so local imports and output paths are unambiguous:
 
 ```bash

@@ -12,6 +12,8 @@ from .constants import (
     REGULAR_RESULT_FILES,
 )
 
+MTHFR_CONTEXTS = ("av12", "av25", "av100", "av200", "wt12", "wt25", "wt100", "wt200")
+
 LOGICAL_KEY = [
     "dataset", "model", "rate", "split", "src", "tgt", "loss_type"
 ]
@@ -30,9 +32,15 @@ def _require_files(directory: Path, names: tuple[str, ...]) -> dict[str, Path]:
 def _shift_type(src: str, tgt: str) -> str:
     if src == tgt:
         return "self"
-    src_family = "wt" if src.startswith("wt") else "av"
-    tgt_family = "wt" if tgt.startswith("wt") else "av"
-    return f"{src_family}→{tgt_family}"
+    def family(context: str) -> str:
+        for prefix in ("wt", "av"):
+            if context.startswith(prefix) and context[len(prefix):].isdigit():
+                return prefix
+        for prefix in ("reference", "minor"):
+            if context.startswith(prefix + "_"):
+                return prefix
+        return context
+    return f"{family(src)}→{family(tgt)}"
 
 
 def validate_normalized_results(df: pd.DataFrame) -> None:
@@ -197,7 +205,8 @@ def _parse_column_loss(
 
 
 def _parse_task_column_losses(
-    path: Path, dataset: str, *, expected_splits: int = 50
+    path: Path, dataset: str, *, expected_splits: int = 50,
+    contexts: tuple[str, ...] = MTHFR_CONTEXTS, rates: tuple[int, ...] | None = None
 ) -> list[dict[str, Any]]:
     frame = pd.read_csv(path)
     required = [
@@ -233,9 +242,10 @@ def _parse_task_column_losses(
         raise ValueError("task-matched Column Mean loss_type/context mismatch")
     if frame.duplicated(LOGICAL_KEY).any():
         raise ValueError("duplicate logical task-matched Column Mean loss rows")
-    contexts = ("av12", "av25", "av100", "av200", "wt12", "wt25", "wt100", "wt200")
-    rates = (10, 20, 40, 60, 80, 90) if dataset == "regular" else (10, 40, 80, 99, 999)
-    expected_rows = len(rates) * expected_splits * (120 if dataset == "regular" else 56)
+    if rates is None:
+        rates = (10, 20, 40, 60, 80, 90) if dataset == "regular" else (10, 40, 80, 99, 999)
+    pairs = len(contexts) * (len(contexts) - 1)
+    expected_rows = len(rates) * expected_splits * (len(contexts) + 2*pairs if dataset == "regular" else pairs)
     if len(frame) != expected_rows or set(frame["rate"]) != set(rates) or set(frame["split"]) != set(range(1, expected_splits + 1)):
         raise ValueError("incomplete task-matched Column Mean loss grid")
     expected = set()
@@ -279,7 +289,8 @@ def _normalized_frame(
     return result
 
 
-def load_main_results(results_dir: Path, *, expected_splits: int = 50) -> pd.DataFrame:
+def load_main_results(results_dir: Path, *, expected_splits: int = 50,
+                      contexts: tuple[str, ...] = MTHFR_CONTEXTS, rates: tuple[int, ...] | None = None) -> pd.DataFrame:
     """Load all required regular result sources into normalized rows."""
     paths = _require_files(results_dir, REGULAR_RESULT_FILES)
     rows: list[dict[str, Any]] = []
@@ -308,7 +319,8 @@ def load_main_results(results_dir: Path, *, expected_splits: int = 50) -> pd.Dat
         "knn", "_score_imputed",
     ))
     rows.extend(_parse_task_column_losses(
-        paths["column_mean_task_losses_regular.csv"], "regular", expected_splits=expected_splits
+        paths["column_mean_task_losses_regular.csv"], "regular", expected_splits=expected_splits,
+        contexts=contexts, rates=rates
     ))
     rows.extend(_parse_pca(paths["pca_rmse_results_all.csv"]))
     return _normalized_frame(rows, "regular")
