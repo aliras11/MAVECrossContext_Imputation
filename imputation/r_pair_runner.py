@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 
 def _label_output(path, train, layout, source, target):
     """Restore input HGVS order before attaching the corresponding pair labels."""
-    result = pd.read_csv(path)
+    result = pd.read_csv(path, converters={"regression_error": str})
     if "hgvs" in result:
         if "hgvs_pro" in result:
             raise ValueError(f"{path}: ambiguous HGVS columns")
@@ -55,8 +55,7 @@ def fit_r(method, data, bank, target, sources, stage, rate, split):
             if method == "regression":
                 command = ["Rscript", str(HERE / "lmm_runon_splits.R"),
                            "--splits_dir", str(pair_bank), "--rate", str(rate), "--splits", str(split),
-                           "--source", source, "--target", target, "--out_dir", str(stage),
-                           "--estimable-only"]
+                           "--source", source, "--target", target, "--out_dir", str(stage)]
             else:
                 script = "mice_rf_run_onsplits.R" if method == "rf" else "mice_runon_splits.R"
                 command = ["Rscript", str(HERE / script), str(pair_bank), str(rate), str(split),

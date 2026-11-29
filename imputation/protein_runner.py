@@ -97,8 +97,7 @@ def process_task(method, target, sources, protein, sequences, bank, out, rate, s
                 if saved.get("fit_provenance") != "new_fit":
                     raise ValueError(f"Missing or invalid pairing-aware fit provenance: {previous}")
                 provenance = saved["fit_provenance"]
-            metrics = score_output(data, prediction, model, source, target, CONTEXTS[protein],
-                                   estimable_only=True)
+            metrics = score_output(data, prediction, model, source, target, CONTEXTS[protein])
             for row in metrics:
                 row.update(protein=protein, rate=rate, split=split, fit_provenance=provenance, **fingerprint)
             rows_by_source.setdefault(source, []).extend(metrics)

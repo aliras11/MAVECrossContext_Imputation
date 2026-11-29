@@ -8,15 +8,17 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"postprocessing"))
-from collect_regular_losses import collect, expected_files, COLUMN, SINGLE, MEAN
-from protein_profiles import CONTEXTS
+from collect_regular_losses import collect, expected_files, COLUMN, SINGLE, MEAN, LINEAR
+from protein_profiles import CONTEXTS, REGRESSIONS
 from mave_statistics.loaders import load_main_results
 
 
-def write_score_grid(protein, root):
+def write_score_grid(protein, root, *, regressions_only=False, release="release", regression_b1=1):
     contexts = CONTEXTS[protein]
     values = {"W": (2, 3), "B1": (1, 4), "B0": (3, 2)}
     for rel, models in expected_files(protein, 40, 1).items():
+        if regressions_only and rel.parent.name != "regression":
+            continue
         path = root / rel
         path.parent.mkdir(parents=True,exist_ok=True)
         with path.open("w",newline="") as out:
@@ -26,17 +28,185 @@ def write_score_grid(protein, root):
                     [(tgt,"W")] + [(c,t) for c in contexts if c!=tgt for t in ("B1","B0")])
                 for other,task in groups:
                     loss,n = values[task]
-                    if model == "basic_linear" and task == "B0":
+                    eligible = 11 if task == "B0" else 7
+                    if model in REGRESSIONS and task == "B0":
                         n,loss=0,float("nan")
+                    elif model in REGRESSIONS and task == "B1":
+                        loss = regression_b1
                     row=dict(protein=protein, rate=40, split=1, source=src, target=tgt,
                              evaluation_source=other, task=task, fit="W" if src==tgt else "B",
-                             model=model,rmse=loss,n=n,eligible=7,sse=loss*loss*n if n else 0,
-                             code_sha256="release",pairing_schema="paired",truth_sha256="truth",
+                             model=model,rmse=loss,n=n,eligible=eligible,sse=loss*loss*n if n else 0,
+                             status="partial_fit_support" if n else "source_required",
+                             unsupported=eligible-n, r_error="", fit_provenance="new_fit",
+                             code_sha256=release,pairing_schema="paired",truth_sha256="truth",
                              train_sha256="masked",mask_sha256="mask",prediction_sha256=model)
+                    if not regressions_only:
+                        del row["r_error"]  # Historical score files predate native condition reporting.
                     if writer is None:
                         writer=csv.DictWriter(out,fieldnames=row)
                         writer.writeheader()
                     writer.writerow(row)
+
+
+def update_score_file(path, change):
+    with path.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    for row in rows:
+        change(row)
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+@pytest.fixture
+def regression_overlay(tmp_path):
+    original = tmp_path / "published" / "predictions"
+    rerun = tmp_path / "rerun"
+    write_score_grid("cbs", original)
+    write_score_grid("cbs", rerun, regressions_only=True, release="fresh-code", regression_b1=5)
+    return original, rerun
+
+
+def collect_cbs(tmp_path, original, **options):
+    dest = tmp_path / "summaries"
+    count = collect("cbs", [original], original.parent / "data_splits", dest,
+                    rates=[40], splits=[1], **options)
+    assert count == 40
+    return dest
+
+
+def test_explicit_overlay_exports_only_fresh_regressions_and_preserves_other_tables(tmp_path, regression_overlay):
+    original, rerun = regression_overlay
+    baseline = collect_cbs(tmp_path, original).resolve()
+    dest = collect_cbs(tmp_path, original, regression_predictions=rerun)
+    regression = pd.read_csv(dest / LINEAR)
+    assert len(regression) == 10
+    assert set(regression.model) == set(REGRESSIONS)
+    assert regression.rmse_test.eq(5).all()
+    assert regression.n_regression_test_loss.eq(4).all()
+    assert regression.rmse_double_missing.isna().all()
+    for published in baseline.glob("*.csv"):
+        if published.name != LINEAR:
+            assert published.read_bytes() == (dest / published.name).read_bytes()
+    assert not (dest / "regression_errors.csv").exists()
+
+
+def test_missing_replacement_never_falls_back_to_old_regression(tmp_path, regression_overlay):
+    original, rerun = regression_overlay
+    next(rerun.rglob("regression/*.csv")).unlink()
+    with pytest.raises(ValueError, match="missing"):
+        collect_cbs(tmp_path, original, regression_predictions=rerun)
+
+
+@pytest.mark.parametrize("column", ["mask_sha256", "train_sha256", "truth_sha256", "pairing_schema"])
+def test_overlay_rejects_disagreement_between_original_and_replacement(tmp_path, regression_overlay, column):
+    original, rerun = regression_overlay
+    for path in rerun.rglob("regression/*.csv"):
+        update_score_file(path, lambda row: row.update({column: "mismatch"}))
+    with pytest.raises(ValueError, match="provenance"):
+        collect_cbs(tmp_path, original, regression_predictions=rerun)
+
+
+@pytest.mark.parametrize("family", ["regression", "mean"])
+def test_overlay_requires_one_code_release_per_source(tmp_path, regression_overlay, family):
+    original, rerun = regression_overlay
+    root = rerun if family == "regression" else original
+    update_score_file(next(root.rglob(f"{family}/*.csv")), lambda row: row.update(code_sha256="third-code"))
+    with pytest.raises(ValueError, match="provenance"):
+        collect_cbs(tmp_path, original, regression_predictions=rerun)
+
+
+def test_single_release_default_rejects_mixed_regression_code(tmp_path, regression_overlay):
+    original, _ = regression_overlay
+    for path in original.rglob("regression/*.csv"):
+        update_score_file(path, lambda row: row.update(code_sha256="other-code"))
+    with pytest.raises(ValueError, match="provenance"):
+        collect_cbs(tmp_path, original)
+
+
+def test_native_error_is_exported_once_and_other_fits_keep_their_measured_loss(tmp_path, regression_overlay):
+    original, rerun = regression_overlay
+    path = next(rerun.rglob("regression/low_b6_to_high_b6.csv"))
+    condition = "contrasts can be applied only to factors with 2 or more levels"
+
+    def fail_interaction(row):
+        if row["model"] == "full_interaction_mixed":
+            row.update(status="r_error", r_error=condition, n=0, unsupported=row["eligible"],
+                       sse=0, rmse="nan")
+
+    update_score_file(path, fail_interaction)
+    dest = collect_cbs(tmp_path, original, regression_predictions=rerun)
+    errors = pd.read_csv(dest / "regression_errors.csv")
+    assert errors.to_dict("records") == [dict(method="full_interaction_mixed", rate=40, split=1,
+        source="low_b6", target="high_b6", b1_eligible=7, b1_predicted=0,
+        b0_eligible=11, b0_predicted=0, r_error=condition)]
+    regression = pd.read_csv(dest / LINEAR)
+    failed = regression.model.eq("full_interaction_mixed") & regression["src-tgt"].eq("low_b6->high_b6")
+    assert failed.sum() == 1
+    assert regression.loc[failed, ["rmse_test", "rmse_double_missing"]].isna().all().all()
+    assert regression.loc[failed, ["n_regression_test_loss", "n_double_missing"]].eq(0).all().all()
+    assert regression.loc[~failed, "rmse_test"].eq(5).all()
+
+
+@pytest.mark.parametrize(("changes", "error"), [
+    ({"fit_provenance": "rescored"}, "provenance"),
+    ({"unsupported": "4"}, "coverage"),
+    ({"status": "r_error", "r_error": "singular"}, "error"),
+    ({"r_error": "unreported condition"}, "error"),
+    ({"status": "r_error", "r_error": ""}, "error"),
+    ({"n": "0", "rmse": "5", "sse": "0"}, "empty loss"),
+])
+def test_overlay_rejects_invalid_regression_scores(tmp_path, regression_overlay, changes, error):
+    original, rerun = regression_overlay
+    def change_basic_b1(row):
+        if row["model"] == "basic_linear" and row["task"] == "B1":
+            row.update(changes)
+    update_score_file(next(rerun.rglob("regression/*.csv")), change_basic_b1)
+    with pytest.raises(ValueError, match=error):
+        collect_cbs(tmp_path, original, regression_predictions=rerun)
+
+
+def test_overlay_rejects_finite_source_missing_regression_predictions(tmp_path, regression_overlay):
+    original, rerun = regression_overlay
+    def impute_b0(row):
+        if row["model"] == "oneparam_linear" and row["task"] == "B0":
+            row.update(n=1, rmse=2, sse=4, unsupported=10, status="partial_fit_support")
+    update_score_file(next(rerun.rglob("regression/*.csv")), impute_b0)
+    with pytest.raises(ValueError, match="B0"):
+        collect_cbs(tmp_path, original, regression_predictions=rerun)
+
+
+@pytest.mark.parametrize("b0_error", ["", "different error"])
+def test_error_must_describe_same_failed_fit_for_both_tasks(tmp_path, regression_overlay, b0_error):
+    original, rerun = regression_overlay
+    def inconsistent_error(row):
+        if row["model"] == "mixed_random":
+            message = "native condition" if row["task"] == "B1" else b0_error
+            row.update(status="r_error" if message else "source_required", r_error=message,
+                       n=0, unsupported=row["eligible"], rmse="nan", sse=0)
+    update_score_file(next(rerun.rglob("regression/*.csv")), inconsistent_error)
+    with pytest.raises(ValueError, match="error"):
+        collect_cbs(tmp_path, original, regression_predictions=rerun)
+
+
+def test_overlay_requires_new_scorer_condition_field(tmp_path, regression_overlay):
+    original, rerun = regression_overlay
+    file = next(rerun.rglob("regression/*.csv"))
+    update_score_file(file, lambda row: row.pop("r_error"))
+    with pytest.raises(ValueError, match="r_error"):
+        collect_cbs(tmp_path, original, regression_predictions=rerun)
+
+
+@pytest.mark.parametrize(("models", "task"), [(REGRESSIONS, "B1"), (["mixed_random"], "B0")])
+def test_overlay_requires_original_task_denominators_for_each_model(tmp_path, regression_overlay, models, task):
+    original, rerun = regression_overlay
+    def change_eligible(row):
+        if row["model"] in models and row["task"] == task:
+            row.update(eligible=int(row["eligible"]) + 1, unsupported=int(row["unsupported"]) + 1)
+    update_score_file(next(rerun.rglob("regression/*.csv")), change_eligible)
+    with pytest.raises(ValueError, match="eligible"):
+        collect_cbs(tmp_path, original, regression_predictions=rerun)
 
 
 @pytest.mark.parametrize("protein",["mthfr","agxt","cbs","aire"])

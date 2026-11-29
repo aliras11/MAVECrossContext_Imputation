@@ -109,14 +109,14 @@ def test_aligned_linear_pairs_use_training_source_and_original_target_truth(tmp_
     output = _pair_output(data, [11, 12, 13, 14, np.nan, np.nan])
     path = tmp_path / "linear.csv"
     output.iloc[::-1].to_csv(path, index=False)
-    b1, b0 = score_output(data, path, "basic_linear", "src", "tgt", ["src", "tgt"], estimable_only=True)
+    b1, b0 = score_output(data, path, "basic_linear", "src", "tgt", ["src", "tgt"])
     assert (b1["eligible"], b1["n"], b1["sse"]) == (1, 1, (14 - 40) ** 2)
     assert (b0["eligible"], b0["n"], b0["status"]) == (2, 0, "source_required")
     # An imputed source or target prediction cannot manufacture B1 support.
     output.loc[output.hgvs_pro.eq("p.Val1Phe"), "src_score"] = 8
     output.to_csv(path, index=False)
     with pytest.raises(ValueError, match="src_score"):
-        score_output(data, path, "basic_linear", "src", "tgt", ["src", "tgt"], estimable_only=True)
+        score_output(data, path, "basic_linear", "src", "tgt", ["src", "tgt"])
 
 
 def test_synonymous_wt_and_unmatched_rows_keep_exact_hgvs(tmp_path):

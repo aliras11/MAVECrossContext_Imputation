@@ -105,7 +105,7 @@ def expected_files(protein, rate, split):
     return result
 
 
-def read_fit_file(path, specs, contexts, protein, rate, split, fingerprints):
+def read_fit_file(path, specs, contexts, protein, rate, split, fingerprints, release):
     grouped = defaultdict(list)
     with path.open(newline="") as stream:
         for row in csv.DictReader(stream):
@@ -116,7 +116,8 @@ def read_fit_file(path, specs, contexts, protein, rate, split, fingerprints):
             identity = (protein, str(rate), str(split), src, tgt, "W" if src == tgt else "B")
             if tuple(row[key] for key in ("protein", "rate", "split", "source", "target", "fit")) != identity:
                 raise ValueError(f"{path}: inconsistent fit identity")
-            for scope, keys in (("release", ("code_sha256","pairing_schema","truth_sha256")),
+            for scope, keys in ((release, ("code_sha256",)),
+                                ("paired truth", ("pairing_schema","truth_sha256")),
                                 ((rate,split), ("train_sha256","mask_sha256"))):
                 values = tuple(row[k] for k in keys)
                 if not all(values) or fingerprints.setdefault(scope, values) != values:
@@ -142,8 +143,38 @@ def read_fit_file(path, specs, contexts, protein, rate, split, fingerprints):
     return grouped
 
 
-def collect(protein, prediction_roots, split_dir, output_dir, rates=RATES, splits=range(1,51), available=False):
+def regression_error(path, rows, *, rerun):
+    """Check native fit outcomes and return one record per failed model and pair."""
+    by_task = {row["task"]: row for row in rows}
+    b1, b0 = by_task["B1"], by_task["B0"]
+    if rerun:
+        for row in rows:
+            if row.get("fit_provenance") != "new_fit":
+                raise ValueError(f"{path}: missing new_fit provenance for {row['model']}")
+            if not row.get("status") or row.get("r_error") is None:
+                raise ValueError(f"{path}: replacement regression requires status and r_error")
+            if row.get("unsupported") != str(int(row["eligible"]) - int(row["n"])):
+                raise ValueError(f"{path}: inconsistent unsupported coverage for {row['model']}")
+        if int(b0["n"]):
+            raise ValueError(f"{path}: regression predicted source-missing B0 targets")
+
+    if not any(row.get("status") == "r_error" or row.get("r_error") for row in rows):
+        return None
+    message = b1.get("r_error") or ""
+    if not message.strip() or any(row.get("status") != "r_error" or row.get("r_error") != message
+                                  or int(row["n"]) != 0 for row in rows):
+        raise ValueError(f"{path}: inconsistent native R error for {b1['model']}")
+    return dict(method=b1["model"], rate=b1["rate"], split=b1["split"], source=b1["source"],
+                target=b1["target"], b1_eligible=b1["eligible"], b1_predicted=b1["n"],
+                b0_eligible=b0["eligible"], b0_predicted=b0["n"], r_error=message)
+
+
+def collect(protein, prediction_roots, split_dir, output_dir, rates=RATES, splits=range(1,51),
+            available=False, regression_predictions=None):
     roots = [Path(root).resolve() for root in prediction_roots]
+    replacement = Path(regression_predictions).resolve() if regression_predictions is not None else None
+    if replacement is not None and available:
+        raise ValueError("Regression replacement requires the complete grid")
     bank = Path(split_dir).resolve()
     run_root = Path(os.path.commonpath([bank, *roots]))
     dest = Path(output_dir).absolute()
@@ -156,6 +187,7 @@ def collect(protein, prediction_roots, split_dir, output_dir, rates=RATES, split
     try:
         with ExitStack() as stack:
             writers = {}
+            error_writer = None
             for name, columns in SCHEMAS.items():
                 out = stack.enter_context((stage/name).open("w", newline=""))
                 writers[name] = csv.DictWriter(out, fieldnames=columns.split())
@@ -166,10 +198,15 @@ def collect(protein, prediction_roots, split_dir, output_dir, rates=RATES, split
                     files = {}
                     for root in roots:
                         for f in (root/folder).glob("*/*.csv"):
+                            if replacement is not None and f.parent.name == "regression":
+                                continue
                             rel = f.relative_to(root)
                             if rel in files:
                                 raise ValueError(f"Duplicate metric file across inputs: {rel}")
                             files[rel] = root
+                    if replacement is not None:
+                        for f in (replacement/folder/"regression").glob("*.csv"):
+                            files[f.relative_to(replacement)] = replacement
                     specs = expected_files(protein, rate, split)
                     missing, extra = specs.keys()-files.keys(), files.keys()-specs.keys()
                     if extra or (missing and not available):
@@ -177,11 +214,29 @@ def collect(protein, prediction_roots, split_dir, output_dir, rates=RATES, split
                     name = f"r{rate}_s{split}.csv"
                     train = (bank/f"test_frac_{rate}"/("train_split_"+name)).relative_to(run_root)
                     mask = train.with_name("mask_"+name)
+                    eligible_by_pair = {}
                     for rel, root in sorted(files.items()):
                         models = specs[rel]
-                        grouped = read_fit_file(root/rel, models, CONTEXTS[protein], protein, rate, split, fingerprints)
+                        rerun = replacement is not None and rel.parent.name == "regression"
+                        release = "regression release" if rerun else "release"
+                        grouped = read_fit_file(root/rel, models, CONTEXTS[protein], protein, rate, split,
+                                                fingerprints, release)
                         for model, (src,tgt,pred) in models.items():
-                            export_fit(writers, model, src, tgt, grouped[model], (root/pred).relative_to(run_root), train, mask)
+                            if replacement is not None and (model == "dual" or rerun):
+                                # DualAE scored the same B1/B0 masks in the original run.
+                                eligible = {r["task"]: int(r["eligible"]) for r in grouped[model]}
+                                if eligible_by_pair.setdefault((src, tgt), eligible) != eligible:
+                                    raise ValueError(f"{root/rel}: B1/B0 eligible counts differ for {model}")
+                            if model in REGRESSIONS:
+                                error = regression_error(root/rel, grouped[model], rerun=rerun)
+                                if error:
+                                    if error_writer is None:
+                                        stream = stack.enter_context((stage/"regression_errors.csv").open("w", newline=""))
+                                        error_writer = csv.DictWriter(stream, fieldnames=error.keys())
+                                        error_writer.writeheader()
+                                    error_writer.writerow(error)
+                            prediction = Path(os.path.relpath(root/pred, run_root))
+                            export_fit(writers, model, src, tgt, grouped[model], prediction, train, mask)
                             fit_count += 1
         if not fit_count:
             raise ValueError("No scored fits found")
@@ -200,6 +255,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("protein", choices=CONTEXTS)
     parser.add_argument("--predictions", type=Path, nargs="+", help="Existing prediction root(s) containing regular_scores.")
+    parser.add_argument("--regression-predictions", type=Path,
+                        help="Use every regression score from this rerun. Other methods use --predictions.")
     parser.add_argument("--splits-dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--available", action="store_true", help="Collect a partial validation grid into a separate explicit directory.")
@@ -209,7 +266,7 @@ def main():
     if args.available and (not args.output_dir or out.absolute() == (root/"splits_results_0506").absolute()):
         parser.error("--available requires a separate --output-dir")
     count = collect(args.protein, args.predictions or [root/"predictions"], args.splits_dir or root/"data_splits",
-                    out, available=args.available)
+                    out, available=args.available, regression_predictions=args.regression_predictions)
     print(f"{args.protein}: collected {count} scored fits into {out}")
 
 

@@ -192,7 +192,7 @@ sbatch --array=2,17 cluster/submit_regular_protein.sh agxt all all --rate 20 40
 - An explicit `--rate` selects all 50 splits unless `--split` is given. Omitting both selects split 1 at 40%. The existing Pitt training/mask banks are read directly. Use `--splits-dir`, `--truth` and `--out-dir` to select other inputs or a separate output root. By default, predictions for each protein go in the `predictions/` directory beside its `data_splits/` directory. On Pitt, the full path is `/net/dali/home/roth/ser219/multiprotein_map_imputation_runs/<protein>/predictions/` for `mthfr`, `agxt`, `cbs`, and `aire`.
 - Between backgrounds, the runner pairs a missense or termination variant by residue position and destination (including `Ter`). For each held-out target, B1 requires a retained experimental score for its matched source variant. Paired prediction tables include both HGVS identifiers and context names.
 - Each fit is validated and scored before publication. R and autoencoder predictions retain the method-specific historical filenames. Within-map mean, kNN and PCA files are partitioned by method, rate, split and target. The HGVS-aligned RMSE and coverage tables live under `regular_scores/rate_<r>/split_<n>/<method>/<source>_to_<target>.csv`. Each within-map fit is also scored on the same B1 and B0 sets as the corresponding between-map fits. AIRE has W only. `--score-only` rescores the selected saved predictions without a fit.
-- Domain regressions leave predictions blank where the fixed effects cannot be estimated from retained training data. Coverage reports include eligible and predicted counts. B0 regression predictions also remain blank because the variant lacks an observed source score. Fit formulas are shared with the historical R entry point.
+- The five source-score regressions use the historical R formulas and batch `predict()` calls (`allow.new.levels=TRUE` for mixed models). The split assigns every held-out target to B1 when its paired experimental source was retained and to B0 otherwise. Scores use the finite predictions R actually returned. A genuine R model or prediction error in a selected pair is logged, copied to `regression_error` in the affected model’s CSV, and reported as `r_error` in the metrics. The output retains the observed data, the eligible counts, and the original error message.
 
 #### Collect regular method-level loss tables
 
@@ -209,6 +209,17 @@ The collector can also run independently on completed scores. Run it on a comput
 ```bash
 python postprocessing/collect_regular_losses.py mthfr
 ```
+
+On Pitt, `bash cluster/submit_regression_rerun.sh PROTEIN NEW_RUN_DIRECTORY` schedules only the five regressions over all 50 splits, six rates, and directed pairs. The final job collects the replacement regression metrics with the existing non-regression results. The destination directory must be new.
+
+For a regression-only rerun, use a separate prediction root to preserve the previous fits. For example, on a compute node the following commands fit one selected split, then collect the full benchmark **after all regression splits and rates have been rerun**.
+
+```bash
+python imputation/run_mthfr.py regression all --source all --rate 90 --split 50 --out-dir "$rerun/predictions"
+python postprocessing/collect_regular_losses.py mthfr --regression-predictions "$rerun/predictions" --output-dir "$rerun/splits_results_0506"
+```
+
+The collector reads all five regressions exclusively from the replacement root and all other methods from the original prediction root(s). It checks consistent truth, masks and pairing across both inputs, and the code fingerprint within each release. When native R errors occur, `regression_errors.csv` identifies affected model/pair/split combinations and their unscored targets. Zero coverage gives undefined RMSE. When plotting methods with failed batches, check their scored coverage before comparing them.
 
 The tables use the historical filenames, task columns, source–target delimiters and scored-point counts. A between-map fit contributes a B1 and a B0 loss. A within-map fit contributes its W loss; Column Mean also exports its task-matched B1/B0 losses. All other matched within-map subsets remain available in the per-fit scores. Regression B0 has zero scored predictions and undefined RMSE. The tables cover held-out **score** loss. Historical training diagnostics and counts that the new scorer does not measure have empty fields. The historical kNN/mean SE-loss rows would require separate SE scoring.
 

@@ -1,6 +1,8 @@
 #!/bin/bash
 #SBATCH --job-name=regular_protein
 #SBATCH --partition=dept_cpu
+#SBATCH --exclude=n041
+# n041 uses system R 4.6; this Pitt run uses the shared R 4.4 package library.
 #SBATCH --array=1-50%8
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=12G

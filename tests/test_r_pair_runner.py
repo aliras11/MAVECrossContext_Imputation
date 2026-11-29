@@ -101,6 +101,22 @@ def test_regression_uses_retained_pair_and_preserves_score_se_masks(pair_data, t
     assert not list(stage.glob(".r_pair_*"))
 
 
+def test_native_batch_error_survives_pair_labelling(pair_data, tmp_path, capfd):
+    require_r_packages("data.table", "optparse", "lme4")
+    data, bank = pair_data
+    data.train.loc[data.train.hgvs_pro == "p.Val81Gly", "domain"] = "never_trained"
+    stage = tmp_path / "out"
+    bridge()("regression", data, bank, "tgt", ["src"], stage, 40, 2)
+    path, = stage.rglob("full_interaction_linear_*.csv")
+    result = pd.read_csv(path).set_index("hgvs_pro")
+    errors = result["regression_error"].unique()
+    assert len(errors) == 1 and "never_trained" in errors[0]
+    assert errors[0] in capfd.readouterr().err
+    assert result.loc["p.Val81Gly", "source_hgvs"] == "p.Ala81Gly"
+    assert result.loc["p.Val81Gly", "src_score"] == pytest.approx(.85)
+    assert result.loc[["p.Val81Gly", "p.Ala81Lys", "p.Val81Leu"], "tgt_score"].isna().all()
+
+
 @pytest.mark.parametrize("method,packages", [
     ("pmm", ("data.table", "mice")),
     ("rf", ("data.table", "miceRanger", "ranger")),
@@ -194,3 +210,13 @@ def test_bridge_requires_pairing_before_launching_r(pair_data, tmp_path, monkeyp
     monkeypatch.setattr("r_pair_runner.subprocess.run", unexpected_fit)
     with pytest.raises(ValueError, match="pair"):
         fit_r("regression", data, bank, "tgt", ["src"], tmp_path/"out", 40, 2)
+
+
+def test_label_output_preserves_literal_na_error_message(pair_data, tmp_path):
+    from r_pair_runner import _label_output
+    data, _ = pair_data
+    train = data.train[["hgvs_pro"]]
+    path = tmp_path / "native_error.csv"
+    train.assign(regression_error="NA").to_csv(path,index=False)
+    _label_output(path, train, None, "src", "tgt")
+    assert pd.read_csv(path, keep_default_na=False).regression_error.eq("NA").all()

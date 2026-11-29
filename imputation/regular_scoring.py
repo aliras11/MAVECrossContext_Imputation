@@ -6,8 +6,6 @@ import pandas as pd
 
 
 from protein_profiles import PCA_RANKS, REGRESSIONS
-INTERACTIONS = ("full_interaction_linear", "full_interaction_mixed")
-DOMAIN_MODELS = (*INTERACTIONS, "mixed_random")
 WITHIN_ONLY = ("mean", "knn_direct", "knn_diff", *(f"pca_k{k}" for k in PCA_RANKS))
 BETWEEN_ONLY = ("dual", "pmm", *REGRESSIONS)
 KEY = "hgvs_pro"
@@ -49,7 +47,7 @@ class RegularSplit:
 
 
 def _read_keyed(path):
-    frame = pd.read_csv(path)
+    frame = pd.read_csv(path, converters={"regression_error": str})
     if "hgvs" in frame:
         if KEY in frame:
             raise ValueError(f"{path}: ambiguous HGVS columns")
@@ -120,34 +118,6 @@ def load_split(truth_path, train_path, mask_path, contexts):
     return RegularSplit(train, truth, mask, contexts)
 
 
-def _regression_support(train, model, source_col, target_col, estimable_only):
-    """Return the prediction support implied by the unmasked regression design."""
-    x = train[source_col]
-    observed = x.notna()
-    if not estimable_only:
-        return observed
-    paired = observed & train[target_col].notna()
-    if not paired.any():
-        return paired
-    if model not in DOMAIN_MODELS:
-        return observed
-    if model in ("full_interaction_mixed", "mixed_random"):
-        paired &= train["str_aa_mut"].notna()
-    domain = train["domain"]
-    groups = x[paired].groupby(domain[paired], observed=True)
-    distinct = groups.nunique()
-    if len(distinct) < 2:
-        # The fixed domain contrast cannot be fit with a single observed level.
-        return pd.Series(False, index=train.index)
-    seen = domain.isin(distinct.index)
-    if model == "mixed_random" and distinct.gt(1).any():
-        # This model shares its fixed slope across all training domains.
-        return observed & seen
-    varying = domain.isin(distinct[distinct.gt(1)].index)
-    same_source = x.eq(domain.map(groups.first()))
-    return observed & seen & (varying | same_source)
-
-
 def _prediction_column(model, target):
     if model in ("single", "dual"):
         return target + "_imputed"
@@ -171,7 +141,7 @@ def _training_seen(data, context):
     return seen
 
 
-def _check_fit(output, train, model, source, target, prediction, support, training_seen):
+def _check_fit(output, train, model, source, target, prediction, held, training_seen):
     sc, tc = source + "_score", target + "_score"
     if model in ("single", "dual"):
         for role, col in (("src", sc), ("tgt", tc)):
@@ -191,20 +161,9 @@ def _check_fit(output, train, model, source, target, prediction, support, traini
     if model in REGRESSIONS:
         expected_pair = sc + "_to_" + tc
         # These CSVs retain observed targets and copy the masked source column.
-        paired = train[sc].notna() & train[tc].notna()
         _check_close(_numeric(output, sc), train[sc], sc)
         retained = train[tc].notna()
         _check_close(prediction[retained], train.loc[retained, tc], tc)
-        if model == "basic_linear" and paired.any():
-            x = train.loc[paired, sc].to_numpy()
-            y = train.loc[paired, tc].to_numpy()
-            wanted = support & ~retained
-            if np.unique(x).size == 1:
-                expected = np.full(wanted.sum(), y.mean())
-            else:
-                fit = np.linalg.lstsq(np.column_stack([np.ones(len(x)), x]), y, rcond=None)[0]
-                expected = fit[0] + fit[1] * train.loc[wanted, sc]
-            _check_close(prediction[wanted], expected, "Basic linear prediction")
     else:
         expected_pair = source + "_to_" + target
     if "map_pair" in output and not output["map_pair"].eq(expected_pair).all():
@@ -212,11 +171,11 @@ def _check_fit(output, train, model, source, target, prediction, support, traini
     if model == "mean":
         means = train.groupby("pos_aminoacid")[tc].mean()
         expected = train[tc].fillna(train["pos_aminoacid"].map(means)).fillna(train[tc].mean())
-        checked = support | train[tc].notna()
+        checked = held | train[tc].notna()
         _check_close(prediction[checked], expected[checked], "Column mean prediction")
 
 
-def score_output(data, path, model, source, target, evaluation_sources, *, estimable_only=False):
+def score_output(data, path, model, source, target, evaluation_sources):
     """Score a fit; cross-context evaluation requires data.set_pairing(sequences)."""
     within = source == target
     allowed = ("single", "rf", *(WITHIN_ONLY if within else BETWEEN_ONLY))
@@ -245,14 +204,22 @@ def score_output(data, path, model, source, target, evaluation_sources, *, estim
     prediction = _numeric(output, _prediction_column(model, target))
     tc = target + "_score"
     held = data.mask[tc].iloc[positions].reset_index(drop=True).eq(1)
+    returned = np.isfinite(prediction)
+    r_error = ""
     if model in REGRESSIONS:
-        support = _regression_support(train, model, source + "_score", tc, estimable_only)
-        check_rows = train[tc].isna()
+        imputed = train[tc].isna() & returned
+        if "regression_error" in output:
+            messages = output["regression_error"].unique()
+            if len(messages) != 1:
+                raise ValueError(f"{path}: inconsistent regression_error across variants")
+            r_error = messages[0]
+            if r_error and imputed.any():
+                raise ValueError(f"{path}: regression_error with finite imputed values")
+        mismatch = imputed & train[source + "_score"].isna()
     else:
         # Alternate-background HGVS rows can be absent from the target sequence
         # tensor. Those structural gaps have no target truth or holdout flag.
-        check_rows = support = held
-    mismatch = check_rows & (np.isfinite(prediction) != support)
+        mismatch = held & ~returned
     if mismatch.any():
         key = train.loc[mismatch, KEY].iloc[0]
         raise ValueError(f"{path}: unexpected prediction coverage for {mismatch.sum()} variants, including {key}")
@@ -261,7 +228,7 @@ def score_output(data, path, model, source, target, evaluation_sources, *, estim
         source_positions = positions if layout is None else layout.source_for_target[positions]
         training_seen = {"src": _training_seen(data, source)[source_positions],
                          "tgt": _training_seen(data, target)[positions]}
-    _check_fit(output, train, model, source, target, prediction, support, training_seen)
+    _check_fit(output, train, model, source, target, prediction, held, training_seen)
 
     groups = [(target, "W", held)] if within else []
     for other in evaluation_sources if within else [source]:
@@ -272,13 +239,15 @@ def score_output(data, path, model, source, target, evaluation_sources, *, estim
     truth = data.truth[tc].to_numpy(dtype=float)[positions]
     rows = []
     for other, task, group in groups:
-        chosen = group & support
+        chosen = group & returned
         eligible, n = int(group.sum()), int(chosen.sum())
         errors = prediction[chosen] - truth[chosen]
         sse = float(errors @ errors)
         if not np.isfinite(sse):
             raise ValueError(f"{path}: nonfinite squared error for {task}")
-        if not eligible:
+        if r_error:
+            status = "r_error"
+        elif not eligible:
             status = "no_eligible"
         elif n == eligible:
             status = "complete"
@@ -288,6 +257,6 @@ def score_output(data, path, model, source, target, evaluation_sources, *, estim
             status = "partial_fit_support" if n else "unsupported_fit"
         rows.append(dict(model=model, source=source, target=target, fit="W" if within else "B",
                          evaluation_source=other, task=task, eligible=eligible, n=n,
-                         unsupported=eligible - n, status=status, sse=sse,
+                         unsupported=eligible - n, status=status, r_error=r_error, sse=sse,
                          rmse=float(np.sqrt(sse / n)) if n else np.nan))
     return rows

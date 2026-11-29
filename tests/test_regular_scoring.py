@@ -1,4 +1,6 @@
-"""Regular masks and sparse regression coverage are keyed by variant."""
+"""Regular masks and native R prediction coverage are keyed by variant."""
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -59,7 +61,7 @@ class RegularScoringTests(unittest.TestCase):
         data.layouts = PairLayouts(coordinates, {context: "A" * 9 for context in self.contexts})
         return data
 
-    def scores(self, output, model, source=SOURCE, *, estimable_only=False, evaluation_sources=None):
+    def scores(self, output, model, source=SOURCE, *, evaluation_sources=None):
         data = self.split()
         path = self.root / "output.csv"
         if source != TARGET:
@@ -67,8 +69,7 @@ class RegularScoringTests(unittest.TestCase):
                                    source_hgvs=output["hgvs_pro"], target_hgvs=output["hgvs_pro"])
         output.to_csv(path, index=False)
         return score_output(data, path, model, source, TARGET,
-                            self.contexts if evaluation_sources is None else evaluation_sources,
-                            estimable_only=estimable_only)
+                            self.contexts if evaluation_sources is None else evaluation_sources)
 
     def completed(self, prediction):
         output = self.train[["hgvs_pro", SC, TC]].sort_index().copy()
@@ -85,6 +86,7 @@ class RegularScoringTests(unittest.TestCase):
                           for r in (by_task["W"], by_task["B1"], by_task["B0"])],
                          [(TARGET, 6, 6, 91), (SOURCE, 4, 4, 30), (SOURCE, 2, 2, 61)])
         self.assertAlmostEqual(by_task["W"]["rmse"], np.sqrt(91/6))
+        self.assertTrue(all(row["r_error"] == "" for row in rows))
 
     def test_single_context_has_only_w(self):
         for name in ("truth", "mask", "train"):
@@ -115,60 +117,90 @@ class RegularScoringTests(unittest.TestCase):
                     self.split()
                 frame.loc[index, column] = saved
 
-    def test_unsupported_domain_rows_counted_and_matched_by_identifier(self):
-        pred = [10, 11, 12, 13, 14, np.nan, np.nan, np.nan, np.nan]
-        for model in ("full_interaction_linear", "full_interaction_mixed"):
-            with self.subTest(model=model):
-                output = self.completed(pred)
-                b1, b0 = self.scores(output, model, estimable_only=True)
-                self.assertEqual((b1["eligible"], b1["n"], b1["unsupported"], b1["status"]),
-                                 (4, 2, 2, "partial_fit_support"))
-                self.assertEqual((b0["eligible"], b0["n"], b0["status"]), (2, 0, "source_required"))
-                self.assertTrue(np.isnan(b0["rmse"]))
-                with self.assertRaises(ValueError):
-                    self.scores(output, model)
-                output.loc[[4, 5], TC] = [np.nan, 15]
-                with self.assertRaises(ValueError):
-                    self.scores(output, model, estimable_only=True)
+    def native_lm(self, formula):
+        input_path = self.root / "r_train.csv"
+        output_path = self.root / "r_output.csv"
+        self.train.rename(columns={SC: "x", TC: "y"}).to_csv(input_path, index=False)
+        native = subprocess.run(["Rscript", "--vanilla", "-e", """
+            args <- commandArgs(trailingOnly = TRUE)
+            d <- read.csv(args[1], na.strings = c("NA", ""))
+            fit <- lm(as.formula(args[3]), data = d)
+            rows <- is.na(d$y) & !is.na(d$x)
+            d$y[rows] <- predict(fit, newdata = d[rows, ])
+            write.csv(d, args[2], row.names = FALSE)
+        """, str(input_path), str(output_path), formula], capture_output=True, text=True, check=True)
+        return pd.read_csv(output_path).rename(columns={"x": SC, "y": TC}), native.stderr
 
-    def test_additive_domain_borrows_common_slope(self):
-        output = self.completed([10, 11, 12, 13, 14, 15, np.nan, np.nan, np.nan])
-        b1, _ = self.scores(output, "mixed_random", estimable_only=True)
-        self.assertEqual((b1["eligible"], b1["n"]), (4, 3))
+    @unittest.skipUnless(shutil.which("Rscript"), "base R required for native prediction fixture")
+    def test_scores_finite_native_prediction_on_singleton_slope_and_counts_native_na(self):
+        # R can return a finite value outside this domain's lone training x.
+        # A missing domain in another held row yields NA in the same predict call.
+        for frame in (self.train, self.truth, self.mask):
+            frame.loc[6, "domain"] = np.nan
+        output, warnings = self.native_lm("y ~ x * domain")
+        self.assertIn("rank-deficient", warnings)
+        prediction = output.set_index("hgvs_pro")[TC]
+        self.assertAlmostEqual(prediction["p.Ala6Gly"], 18)
+        self.assertTrue(np.isnan(prediction["p.Ala7Gly"]))
+        b1, b0 = self.scores(output, "full_interaction_linear")
+        self.assertEqual((b1["eligible"], b1["n"], b1["unsupported"], b1["status"]),
+                         (4, 3, 1, "partial_fit_support"))
+        self.assertAlmostEqual(b1["sse"], 13)
+        self.assertEqual((b0["eligible"], b0["n"], b0["status"]), (2, 0, "source_required"))
+        self.assertEqual(b1["r_error"], "")
 
-    def test_no_complete_training_domain_contrast(self):
-        for table in [self.truth, self.mask, self.train]:
-            table.loc[2, "str_aa_mut"] = np.nan
-        output = self.completed([10, 11, 12, *[np.nan]*6])
-        b1, _ = self.scores(output, "full_interaction_mixed", estimable_only=True)
-        self.assertEqual((b1["n"], b1["status"]), (0, "unsupported_fit"))
+    @unittest.skipUnless(shutil.which("Rscript"), "base R required for native prediction fixture")
+    def test_scores_basic_linear_predictions_returned_for_near_constant_source(self):
+        for frame in (self.train, self.truth):
+            frame.loc[[0, 1, 2], SC] = [1., 1.00000001, 1.00000002]
+        output, warnings = self.native_lm("y ~ x")
+        self.assertIn("rank-deficient", warnings)
+        b1, _ = self.scores(output, "basic_linear")
+        self.assertEqual((b1["eligible"], b1["n"]), (4, 4))
+        self.assertAlmostEqual(b1["sse"], 54)
 
-    def test_no_paired_training_rows_withholds_all_five_regressions(self):
-        for col in [SC, SOURCE + "_se"]:
-            self.train.loc[[0, 1, 2], col] = np.nan
-            self.mask.loc[[0, 1, 2], col] = 1
-        output = self.completed(self.train[TC].sort_index())
+    def test_blank_regression_output_preserves_all_eligible_rows(self):
+        output = self.completed(self.train[TC].sort_index()).assign(regression_error="")
         for model in ("basic_linear", "oneparam_linear", "full_interaction_linear",
                       "full_interaction_mixed", "mixed_random"):
             with self.subTest(model=model):
-                b1, b0 = self.scores(output, model, estimable_only=True)
+                b1, b0 = self.scores(output, model)
                 self.assertEqual((b1["eligible"], b1["n"], b1["status"]), (4, 0, "unsupported_fit"))
+                self.assertTrue(np.isnan(b1["rmse"]))
                 self.assertEqual((b0["eligible"], b0["n"], b0["status"]), (2, 0, "source_required"))
 
-    def test_additive_without_within_domain_variation(self):
-        for frame in (self.truth, self.train):
-            frame.loc[1, SC] = 1
-        output = self.completed([10, 11, 12, np.nan, 12, np.nan, np.nan, np.nan, np.nan])
-        b1, _ = self.scores(output, "mixed_random", estimable_only=True)
-        self.assertEqual((b1["eligible"], b1["n"]), (4, 1))
+    def test_native_error_carries_condition_and_preserves_b1_and_b0_denominators(self):
+        for condition in ("factor domain has new level unseen", "NA"):
+            with self.subTest(condition=condition):
+                output = self.completed(self.train[TC].sort_index()).assign(regression_error=condition)
+                b1, b0 = self.scores(output, "full_interaction_linear")
+                self.assertEqual((b1["eligible"], b0["eligible"]), (4, 2))
+                for row in (b1, b0):
+                    self.assertEqual((row["n"], row["unsupported"]), (0, row["eligible"]))
+                    self.assertEqual((row["status"], row["r_error"], row["sse"]), ("r_error", condition, 0))
+                    self.assertTrue(np.isnan(row["rmse"]))
 
-    def test_sparse_rules_do_not_permit_nonfinite_supported_or_finite_b0(self):
-        for index, value in [(3, np.nan), (3, np.inf), (7, 50)]:
+    def test_inconsistent_native_errors_and_imputations_on_failed_fit_rejected(self):
+        # Include a target missing before masking to check the whole newdata batch.
+        for col in (TC, TARGET + "_se"):
+            self.truth.loc[3, col] = np.nan
+            self.mask.loc[3, col] = 0
+        output = self.completed(self.train[TC].sort_index()).assign(regression_error="R fit failed")
+        for col, index, value in [("regression_error", 1, ""), ("regression_error", 2, "different"),
+                                  (TC, 3, 2), (TC, 4, 2)]:
+            with self.subTest(col=col, index=index, value=value):
+                bad = output.copy()
+                bad.loc[index, col] = value
+                with self.assertRaisesRegex(ValueError, "regression_error"):
+                    self.scores(bad, "full_interaction_mixed")
+
+    def test_regressions_reject_infinite_prediction_and_predictions_without_source(self):
+        for index, value in [(3, np.inf), (7, 50), (8, 50)]:
             with self.subTest(index=index, value=value):
                 output = self.completed([10, 11, 12, 13, 14, 15, 16, np.nan, np.nan])
                 output.loc[index, TC] = value
                 with self.assertRaises(ValueError):
-                    self.scores(output, "oneparam_linear", estimable_only=True)
+                    self.scores(output, "oneparam_linear")
 
     def test_corrupt_named_output_and_ae_seen_flag(self):
         out = self.truth[["hgvs_pro"]].assign(**{TARGET + "_imputed": self.truth[TC]})
@@ -185,11 +217,14 @@ class RegularScoringTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.scores(bad, "single")
 
-    def test_basic_linear_uses_only_observed_pairs(self):
+    def test_regression_preserves_source_and_observed_targets(self):
         # Training pairs y = x + 9. The final rows have no observed source.
         output = self.completed([10, 11, 12, 13, 12, 18, 17, np.nan, np.nan])
         self.assertEqual(self.scores(output, "basic_linear")[0]["n"], 4)
-        for c, i in [(TC, 0), (SC, 4), (TC, 5)]:
+        output.loc[3, TC] = np.nan
+        partial = self.scores(output, "basic_linear")[0]
+        self.assertEqual((partial["eligible"], partial["n"]), (4, 3))
+        for c, i in [(TC, 0), (SC, 4)]:
             with self.subTest(column=c, index=i):
                 bad = output.copy()
                 bad.loc[i, c] += 1.
